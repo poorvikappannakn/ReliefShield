@@ -3,18 +3,20 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from datetime import datetime, timezone
-from pathlib import Path
 import uuid
 
 import streamlit as st
 
-from crypto.hybrid import package_digest
+from crypto.hybrid import CENTRE_ID, DISASTER_TYPES, ISSUER_ID, MAX_AMOUNT, MAX_PACKAGE_BYTES, package_digest
 from crypto.rsa import generate_keypair
-from database.db import TransactionStore
-from services.attack_simulator import run_attack_suite
+from database.db import NORMAL_DATABASE, TransactionStore
+from attack_page import render_exercises
+from aes_lab import aes_lab
+from rsa_lab import rsa_lab
 from services.issuer import issue_payment
-from services.receiver import process_package
+from services.receiver import authorize_payment, input_digest, verify_for_review
 
 
 st.set_page_config(page_title="ReliefShield", page_icon="🛡️", layout="wide")
@@ -32,16 +34,19 @@ def attack_keys():
 
 
 @st.cache_resource
-def transaction_store():
-    return TransactionStore("data/reliefshield.sqlite3")
+def transaction_store(path):
+    return TransactionStore(path)
 
 
 def _json_text(value) -> str:
     return json.dumps(value, indent=2, ensure_ascii=False)
 
 
-def _status(ok: bool, title: str, detail: str) -> None:
-    (st.success if ok else st.error)(f"**{title}:** {detail}")
+def _status(ok: bool | None, title: str, detail: str) -> None:
+    if ok is None:
+        st.caption(f"{title} · Not reached")
+    else:
+        (st.success if ok else st.error)(f"**{title}** · {detail}")
 
 
 def dashboard() -> None:
@@ -60,22 +65,27 @@ def dashboard() -> None:
     st.caption("All names and beneficiary details entered here must be synthetic. No real money is transferred.")
 
 
-def organization_page() -> None:
-    st.title("Relief Organization")
-    st.write("Create a synthetic beneficiary payment record and export its signed encrypted package.")
-    with st.form("beneficiary_form"):
+def _new_draft():
+    return {"transaction_id": f"RS-{uuid.uuid4().hex[:12].upper()}",
+            "beneficiary_id": f"BEN-{uuid.uuid4().hex[:8].upper()}",
+            "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+
+
+def _issue_form(draft):
+    with st.form(f"beneficiary_form_{draft['transaction_id']}"):
         col1, col2 = st.columns(2)
         with col1:
-            transaction_id = st.text_input("Transaction ID", value=f"RS-{uuid.uuid4().hex[:12].upper()}")
-            beneficiary_id = st.text_input("Beneficiary ID", value=f"BEN-{uuid.uuid4().hex[:8].upper()}")
+            transaction_id = st.text_input("Transaction ID", value=draft["transaction_id"], key="draft_tx")
+            beneficiary_id = st.text_input("Beneficiary ID", value=draft["beneficiary_id"], key="draft_ben")
             beneficiary_name = st.text_input("Beneficiary name", value="Asha Demo")
             district = st.text_input("District", value="Demo District")
             state = st.text_input("State", value="Assam")
         with col2:
-            disaster_type = st.selectbox("Disaster type", ["Flood", "Cyclone", "Earthquake", "Drought", "Other"])
-            relief_amount = st.number_input("Relief amount (Rs.)", min_value=1, value=5000, step=500)
-            distribution_centre = st.text_input("Distribution centre", value="centre-demo")
-            timestamp = st.text_input("Timestamp (UTC)", value=datetime.now(timezone.utc).isoformat(timespec="seconds"))
+            disaster_type = st.selectbox("Disaster type", DISASTER_TYPES)
+            relief_amount = st.number_input("Relief amount (Rs.)", min_value=1, max_value=MAX_AMOUNT, value=5000, step=500)
+            distribution_centre = st.text_input("Distribution centre", value=CENTRE_ID, disabled=True)
+            timestamp = st.text_input("Timestamp (timezone required)", value=draft["timestamp"], key="draft_time",
+                                      help="UTC is the default. Other valid ISO 8601 offsets, such as +05:30, are accepted.")
         submitted = st.form_submit_button("Encrypt and sign transaction", type="primary")
     if submitted:
         issuer, centre = demo_keys()
@@ -86,17 +96,28 @@ def organization_page() -> None:
             "distribution_centre": distribution_centre.strip(), "timestamp": timestamp.strip(),
         }
         try:
-            package = issue_payment(record, centre[0], issuer[1], "relief-org-demo", "centre-demo")
+            package = issue_payment(record, centre[0], issuer[1], ISSUER_ID, CENTRE_ID)
             st.session_state["record"] = record
             st.session_state["package"] = package
-            st.success("Transaction encrypted and signed.")
+            st.rerun()
         except (ValueError, TypeError) as exc:
             st.error(f"Could not create transaction: {exc}")
 
-    if "package" in st.session_state:
+
+def organization_page() -> None:
+    st.title("Relief Organization")
+    st.write("Create a synthetic beneficiary payment record and export its signed encrypted package.")
+    if st.button("New transaction") or "draft" not in st.session_state:
+        st.session_state["draft"] = _new_draft()
+        for key in ("draft_tx", "draft_ben", "draft_time", "record", "package"):
+            st.session_state.pop(key, None)
+    if "package" not in st.session_state:
+        _issue_form(st.session_state["draft"])
+    else:
+        st.success("Transaction encrypted and signed.")
         package = st.session_state["package"]
         record = st.session_state["record"]
-        st.markdown("### Created transaction")
+        st.markdown("### Issued transaction")
         with st.expander("Original synthetic beneficiary record", expanded=True):
             st.json(record)
         col_a, col_b = st.columns(2)
@@ -106,36 +127,52 @@ def organization_page() -> None:
             st.markdown("**Encrypted AES key (RSA-OAEP, base64)**")
             st.code(package["encrypted_aes_key"], language="text")
         with col_b:
-            st.markdown("**Package SHA-256**")
+            st.markdown("**SHA-256 of the signed fields**")
             st.code(package_digest(package), language="text")
             st.markdown("**RSA-PSS digital signature (base64)**")
             st.code(package["signature"], language="text")
         st.download_button("Download secure transaction package", _json_text(package),
                            file_name=f"{record['transaction_id']}.json", mime="application/json")
         st.caption("The package excludes issuer/centre private keys and the plaintext AES key.")
+        st.caption("Operational RSA identities live in memory. Restarting the Streamlit server or clearing its "
+                   "resource cache generates new identities. Earlier downloads may then fail verification or "
+                   "decryption. The SQLite transaction ledger persists independently.")
 
 
 def distribution_page() -> None:
     st.title("Distribution Centre")
-    st.write("Verify the sender, recover the record, check replay status, then record a simulated decision.")
+    st.write("Verify and decrypt the signed package, then review its details before authorizing a simulated payment.")
     default = _json_text(st.session_state["package"]) if "package" in st.session_state else ""
     upload = st.file_uploader("Import package JSON", type=["json"])
-    if upload is not None:
+    if upload is None:
+        package_text = st.text_area("Or paste the secure transaction package", value=default, height=220)
+        source = "paste"
+    else:
+        source = ("upload", upload.file_id)
+        if upload.size > MAX_PACKAGE_BYTES:
+            st.session_state.pop("last_result", None)
+            st.error("Uploaded package exceeds the JSON size limit.")
+            return
         try:
-            default = upload.getvalue().decode("utf-8")
+            package_text = upload.getvalue().decode("utf-8")
         except UnicodeDecodeError:
-            st.error("Uploaded package is not UTF-8 JSON.")
-    package_text = st.text_area("Or paste the secure transaction package", value=default, height=220)
-    decision = st.radio("Simulated payment decision after successful validation", ["Approve", "Reject"], horizontal=True)
-    if st.button("Verify and process package", type="primary"):
+            st.session_state.pop("last_result", None)
+            st.error("Uploaded package is not UTF-8 JSON. Replace or remove the upload.")
+            return
+    selection = (source, input_digest(package_text))
+    if st.session_state.get("receiver_input") != selection:
+        st.session_state.pop("last_result", None)
+        st.session_state["receiver_input"] = selection
+    pending = st.session_state.get("last_result", {}).get("status") == "verified"
+    if st.button("Verify and decrypt package", type="primary", disabled=pending or not package_text.strip()):
+        issuer, centre = demo_keys()
+        st.session_state.pop("last_result", None)
         try:
-            package = json.loads(package_text)
-            issuer, centre = demo_keys()
-            result = process_package(package, centre[1], issuer[0], transaction_store(),
-                                     "relief-org-demo", "centre-demo", approve=decision == "Approve")
-            st.session_state["last_result"] = result
-        except (json.JSONDecodeError, TypeError) as exc:
-            st.error(f"Cannot read package JSON: {exc}")
+            st.session_state["last_result"] = verify_for_review(
+                package_text, centre[1], issuer[0], transaction_store(NORMAL_DATABASE),
+            )
+        except sqlite3.Error:
+            st.error("The transaction database is unavailable. Check history before retrying.")
     result = st.session_state.get("last_result")
     if result:
         st.markdown(f"### Result: {result['status'].upper()}")
@@ -143,71 +180,108 @@ def distribution_page() -> None:
             _status(stage["ok"], stage["stage"], stage["detail"])
         st.write(result["message"])
         if result.get("record"):
-            st.markdown("**Decrypted record**")
-            st.json(result["record"])
+            record = result["record"]
+            st.subheader("Authenticated beneficiary record")
+            st.metric("Relief amount", f"₹{record['relief_amount']:,}")
+            for field in ("transaction_id", "beneficiary_id", "beneficiary_name", "district", "state",
+                          "disaster_type", "distribution_centre", "timestamp"):
+                st.text(f"{field.replace('_', ' ').capitalize()} · {record[field]}")
+        if result["status"] == "verified":
+            left, right = st.columns(2)
+            approve = left.button("Approve payment", key=f"approve_{result['input_digest']}")
+            reject = right.button("Reject payment", key=f"reject_{result['input_digest']}")
+            if approve or reject:
+                issuer, centre = demo_keys()
+                st.session_state.pop("last_result", None)
+                try:
+                    st.session_state["last_result"] = authorize_payment(
+                        package_text, result, centre[1], issuer[0], transaction_store(NORMAL_DATABASE),
+                        approve=approve and not reject,
+                    )
+                except sqlite3.Error:
+                    st.session_state["receiver_error"] = "The transaction database is unavailable. Check history before retrying."
+                except ValueError:
+                    st.session_state["receiver_error"] = "Decision unavailable. Check history and verify the package again."
+                st.rerun()
+    if error := st.session_state.pop("receiver_error", None):
+        st.error(error)
 
 
 def attack_page() -> None:
     st.title("Attack Simulation")
-    st.write("Each row below comes from running the actual package and cryptographic verification code.")
-    if "package" not in st.session_state:
-        st.info("Create a transaction on the Relief Organization page first. A synthetic Rs. 5,000 example will be used if you continue.")
-    if st.button("Run all five attack demonstrations", type="primary"):
-        issuer, centre = demo_keys()
-        attacker, wrong = attack_keys()
-        if "package" in st.session_state:
-            package = st.session_state["package"]
-            record = st.session_state["record"]
-        else:
+    issuer, centre = demo_keys()
+    if "package" in st.session_state:
+        record, package = st.session_state["record"], st.session_state["package"]
+    else:
+        st.info("This exercise uses a synthetic example. Issue a transaction to use your own synthetic record.")
+        if "example_package" not in st.session_state:
             record = {
                 "transaction_id": f"ATTACK-{uuid.uuid4().hex[:10]}", "beneficiary_id": "BEN-DEMO",
                 "beneficiary_name": "Asha Demo", "district": "Demo District", "state": "Assam",
-                "disaster_type": "Flood", "relief_amount": 5000,
-                "distribution_centre": "centre-demo", "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "disaster_type": "Flood", "relief_amount": 5000, "distribution_centre": CENTRE_ID,
+                "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             }
-            package = issue_payment(record, centre[0], issuer[1], "relief-org-demo", "centre-demo")
-        st.session_state["attack_record"] = record
-        st.session_state["attack_results"] = run_attack_suite(
-            record, package, issuer[1], issuer[0], centre[1], wrong[1], attacker[1], transaction_store()
-        )
-    if "attack_record" in st.session_state:
-        with st.expander("Original synthetic input record", expanded=True):
-            st.json(st.session_state["attack_record"])
-    for item in st.session_state.get("attack_results", []):
-        st.markdown(f"### {item['attack']}")
-        st.write(f"**Input:** {item['input']}  \n**Attack:** {item['detail']}")
-        _status(item["rejected"], "Observed result", "Rejected as expected" if item["rejected"] else "Attack was not rejected")
-        st.caption(item["reason"])
+            package = issue_payment(record, centre[0], issuer[1], ISSUER_ID, CENTRE_ID)
+            st.session_state["example_package"] = record, package
+        record, package = st.session_state["example_package"]
+    attacker, unrelated = attack_keys()
+    try:
+        render_exercises(record, package, issuer, centre, attacker, unrelated)
+    except (OSError, sqlite3.Error):
+        st.error("The temporary replay ledger is unavailable. Reset the exercise and try again.")
 
 
 def history_page() -> None:
     st.title("Transaction History")
     st.write("SQLite stores transaction IDs, attempt timestamps, status, and a short reason. Beneficiary details and cryptographic keys are not stored in the log.")
-    store = transaction_store()
-    st.markdown("### Processed transaction IDs")
-    st.dataframe(store.processed(), use_container_width=True, hide_index=True)
-    st.markdown("### All processing attempts")
-    st.dataframe(store.history(), use_container_width=True, hide_index=True)
+    st.caption("New exercises use temporary ledgers. Older REPLAY-prefixed entries from earlier versions may still appear here.")
+    try:
+        store = transaction_store(NORMAL_DATABASE)
+        processed, attempts = store.processed(), store.history()
+    except sqlite3.Error:
+        st.error("Could not read transaction history. Check access to the local database.")
+        return
+    st.markdown("### Latest 500 approved transaction IDs")
+    st.dataframe(processed, hide_index=True)
+    st.markdown("### Latest 500 processing attempts")
+    st.dataframe(attempts, hide_index=True)
 
 
 def performance_page() -> None:
+    from benchmark import BENCHMARK_PLAINTEXT, export_results, measure
+
     st.title("Performance Analysis")
-    st.write("Run measurements on this machine. RSA-2048 key generation is measured once; other operations use the selected repetition count.")
+    st.write("AES-GCM encrypts the beneficiary JSON. RSA-OAEP wraps its short AES key, and RSA-PSS signs the package. Timings below measure these distinct jobs on this machine.")
+    st.caption(f"AES input is {len(BENCHMARK_PLAINTEXT):,} bytes. RSA key generation runs once. Each other operation uses the selected repetition count.")
     repetitions = st.number_input("Repetitions per operation", min_value=1, max_value=20, value=3)
     if st.button("Measure operations", type="primary"):
-        with st.spinner("Measuring handwritten primitives; RSA key generation can take a little while…"):
-            from benchmark import measure, save_results
-            result = measure(int(repetitions))
-            save_results(result)
-            st.session_state["benchmarks"] = result
-    results = st.session_state.get("benchmarks")
-    if results:
-        st.dataframe(results, use_container_width=True, hide_index=True)
-        graph = Path("results/benchmark.png")
-        if graph.exists():
-            st.image(str(graph), caption="Measured execution times (milliseconds)")
-        st.download_button("Download measured CSV", Path("results/benchmark.csv").read_bytes(),
-                           file_name="reliefshield-benchmark.csv", mime="text/csv")
+        st.session_state.pop("benchmarks", None)
+        try:
+            with st.spinner("Measuring handwritten cryptographic operations…"):
+                rows = measure(int(repetitions))
+                st.session_state["benchmarks"] = rows, export_results(rows)
+        except (OSError, RuntimeError, ValueError, ImportError) as exc:
+            st.error(f"Measurement or export failed. {exc}")
+    if "benchmarks" in st.session_state:
+        rows, exports = st.session_state["benchmarks"]
+        completed_repetitions = rows[0]["samples"]  # AES encryption uses the run's requested count.
+        st.markdown(f"**Completed run · Repetitions per operation: {completed_repetitions}** (RSA key generation ran once.)")
+        if repetitions != completed_repetitions:
+            st.info(f"The selector now shows {repetitions}. Choose Measure operations again to obtain new measurements.")
+        st.dataframe(rows, hide_index=True)
+        st.image(exports["png"], caption="Mean and observed range in milliseconds")
+        for ext, mime in (("csv", "text/csv"), ("json", "application/json"), ("png", "image/png")):
+            st.download_button(f"Download {ext.upper()}", exports[ext],
+                               file_name=f"reliefshield-benchmark.{ext}", mime=mime)
+
+
+def cryptography_lab():
+    st.title("Cryptography Lab")
+    algorithm = st.radio("Algorithm", ["AES-128", "RSA"], horizontal=True, key="lab_algorithm")
+    if algorithm == "AES-128":
+        aes_lab()
+    else:
+        rsa_lab()
 
 
 PAGES = {
@@ -217,6 +291,7 @@ PAGES = {
     "Attack Simulation": attack_page,
     "Transaction History": history_page,
     "Performance Analysis": performance_page,
+    "Cryptography Lab": cryptography_lab,
 }
 with st.sidebar:
     st.title("ReliefShield")

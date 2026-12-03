@@ -1,5 +1,6 @@
 import pytest
 
+from crypto import aes
 from crypto.aes import decrypt_block, encrypt_block, gcm_decrypt, gcm_encrypt
 
 
@@ -46,4 +47,22 @@ def test_aes_rejects_bad_lengths():
         encrypt_block(bytes(16), bytes(15))
     with pytest.raises(ValueError):
         gcm_encrypt(bytes(16), b"", nonce=bytes(11))
+
+
+def test_gcm_counter_limit_for_both_directions(monkeypatch):
+    max_bytes = 2**36 - 32
+    aes._validate_gcm_payload_length(max_bytes)
+
+    class Oversize:
+        def __len__(self):
+            return max_bytes + 1
+
+    def unexpected_block(*args):
+        pytest.fail("An oversized payload reached AES block processing")
+
+    monkeypatch.setattr(aes, "encrypt_block", unexpected_block)
+    with pytest.raises(ValueError, match="GCM payload is too long"):
+        gcm_encrypt(bytes(16), Oversize(), nonce=bytes(12))
+    with pytest.raises(ValueError, match="GCM payload is too long"):
+        gcm_decrypt(bytes(16), bytes(12), Oversize(), bytes(16))
 

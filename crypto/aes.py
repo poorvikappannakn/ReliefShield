@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hmac
 import secrets
+from typing import NamedTuple
 
 BLOCK_SIZE = 16
 AES128_KEY_SIZE = 16
@@ -51,7 +52,21 @@ def _gf_mul(a: int, b: int) -> int:
     return result
 
 
-def expand_key(key: bytes) -> bytes:
+class ExpansionCore(NamedTuple):
+    rotated: bytes
+    substituted: bytes
+    rcon: int
+    transformed: bytes
+
+
+class RoundStep(NamedTuple):
+    round_number: int
+    operation: str
+    before: bytes
+    after: bytes
+
+
+def expand_key(key: bytes, *, cores: list[ExpansionCore] | None = None) -> bytes:
     """Expand a 16-byte AES key into the 176 bytes for 11 round keys."""
     if len(key) != AES128_KEY_SIZE:
         raise ValueError("AES-128 keys must contain exactly 16 bytes")
@@ -61,9 +76,13 @@ def expand_key(key: bytes) -> bytes:
     while generated < 176:
         temp = expanded[-4:]
         if generated % 16 == 0:
-            temp = temp[1:] + temp[:1]
-            temp = [SBOX[x] for x in temp]
+            rotated = temp[1:] + temp[:1]
+            temp = [SBOX[x] for x in rotated]
+            if cores is not None:
+                substituted = bytes(temp)
             temp[0] ^= RCON[round_index]
+            if cores is not None:
+                cores.append(ExpansionCore(bytes(rotated), substituted, RCON[round_index], bytes(temp)))
             round_index += 1
         for item in temp:
             expanded.append(expanded[generated - 16] ^ item)
@@ -116,39 +135,46 @@ def _inv_mix_columns(state: list[int]) -> None:
         state[i + 3] = _gf_mul(a0, 11) ^ _gf_mul(a1, 13) ^ _gf_mul(a2, 9) ^ _gf_mul(a3, 14)
 
 
-def encrypt_block(block: bytes, key: bytes) -> bytes:
+def _apply_step(trace, number, name, state, transform, *args):
+    """Only an explicit lab caller receives snapshots of the working state."""
+    if trace is None:
+        transform(state, *args)
+        return
+    before = bytes(state)
+    transform(state, *args)
+    trace.append(RoundStep(number, name, before, bytes(state)))
+
+
+def encrypt_block(block: bytes, key: bytes, *, trace: list[RoundStep] | None = None) -> bytes:
     """Encrypt one 16-byte block with AES-128 (no block padding)."""
     if len(block) != BLOCK_SIZE:
         raise ValueError("AES block must contain exactly 16 bytes")
     keys = expand_key(key)
     state = list(block)
-    _add_round_key(state, keys[:16])
-    for round_number in range(1, 10):
-        _sub_bytes(state, SBOX)
-        _shift_rows(state)
-        _mix_columns(state)
-        _add_round_key(state, keys[round_number * 16:(round_number + 1) * 16])
-    _sub_bytes(state, SBOX)
-    _shift_rows(state)
-    _add_round_key(state, keys[160:176])
+    _apply_step(trace, 0, "AddRoundKey", state, _add_round_key, keys[:16])
+    for number in range(1, 11):
+        _apply_step(trace, number, "SubBytes", state, _sub_bytes, SBOX)
+        _apply_step(trace, number, "ShiftRows", state, _shift_rows)
+        if number < 10:
+            _apply_step(trace, number, "MixColumns", state, _mix_columns)
+        _apply_step(trace, number, "AddRoundKey", state, _add_round_key, keys[16 * number:16 * (number + 1)])
     return bytes(state)
 
 
-def decrypt_block(block: bytes, key: bytes) -> bytes:
+def decrypt_block(block: bytes, key: bytes, *, trace: list[RoundStep] | None = None) -> bytes:
     """Decrypt one 16-byte AES-128 block (no block padding)."""
     if len(block) != BLOCK_SIZE:
         raise ValueError("AES block must contain exactly 16 bytes")
     keys = expand_key(key)
     state = list(block)
-    _add_round_key(state, keys[160:176])
-    for round_number in range(9, 0, -1):
-        _inv_shift_rows(state)
-        _sub_bytes(state, INV_SBOX)
-        _add_round_key(state, keys[round_number * 16:(round_number + 1) * 16])
-        _inv_mix_columns(state)
-    _inv_shift_rows(state)
-    _sub_bytes(state, INV_SBOX)
-    _add_round_key(state, keys[:16])
+    _apply_step(trace, 0, "AddRoundKey", state, _add_round_key, keys[160:176])
+    for number in range(1, 11):
+        offset = 16 * (10 - number)
+        _apply_step(trace, number, "InvShiftRows", state, _inv_shift_rows)
+        _apply_step(trace, number, "InvSubBytes", state, _sub_bytes, INV_SBOX)
+        _apply_step(trace, number, "AddRoundKey", state, _add_round_key, keys[offset:offset + 16])
+        if number < 10:
+            _apply_step(trace, number, "InvMixColumns", state, _inv_mix_columns)
     return bytes(state)
 
 
@@ -182,6 +208,11 @@ def _ghash(h: bytes, aad: bytes, ciphertext: bytes) -> bytes:
     return y.to_bytes(16, "big")
 
 
+def _validate_gcm_payload_length(length: int) -> None:
+    if length > ((1 << 32) - 2) * BLOCK_SIZE:
+        raise ValueError("GCM payload is too long")
+
+
 def gcm_encrypt(key: bytes, plaintext: bytes, aad: bytes = b"", nonce: bytes | None = None) -> tuple[bytes, bytes, bytes]:
     """Return (nonce, ciphertext, tag) for AES-128-GCM."""
     if len(key) != AES128_KEY_SIZE:
@@ -189,8 +220,7 @@ def gcm_encrypt(key: bytes, plaintext: bytes, aad: bytes = b"", nonce: bytes | N
     nonce = secrets.token_bytes(GCM_NONCE_SIZE) if nonce is None else nonce
     if len(nonce) != GCM_NONCE_SIZE:
         raise ValueError("GCM nonce must contain exactly 12 bytes")
-    if len(plaintext) > ((1 << 32) - 2) * BLOCK_SIZE:
-        raise ValueError("GCM plaintext is too long")
+    _validate_gcm_payload_length(len(plaintext))
     h = encrypt_block(bytes(BLOCK_SIZE), key)
     j0 = nonce + b"\0\0\0\1"
     counter = j0
@@ -215,6 +245,7 @@ def gcm_decrypt(key: bytes, nonce: bytes, ciphertext: bytes, tag: bytes, aad: by
         raise ValueError("GCM nonce must contain exactly 12 bytes")
     if len(tag) != GCM_TAG_SIZE:
         raise ValueError("GCM tag must contain exactly 16 bytes")
+    _validate_gcm_payload_length(len(ciphertext))
     h = encrypt_block(bytes(BLOCK_SIZE), key)
     j0 = nonce + b"\0\0\0\1"
     auth = _ghash(h, aad, ciphertext)

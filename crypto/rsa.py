@@ -22,7 +22,7 @@ class RSAPublicKey:
         return (self.n.bit_length() + 7) // 8
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, repr=False)
 class RSAPrivateKey:
     n: int
     e: int
@@ -81,6 +81,8 @@ def modular_exponentiation(base: int, exponent: int, modulus: int) -> int:
 
 def is_probable_prime(candidate: int, rounds: int = 40) -> bool:
     """Miller-Rabin probable-prime test with independently random bases."""
+    if type(rounds) is not int or rounds < 1:
+        raise ValueError("Miller-Rabin requires at least one round")
     if candidate < 2:
         return False
     small_primes = (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37)
@@ -112,6 +114,8 @@ def generate_prime(bits: int, e: int = 65537, rounds: int = 40) -> int:
     """Generate a probable prime with the top and low bits set."""
     if bits < 16:
         raise ValueError("prime size must be at least 16 bits")
+    if type(e) is not int or e < 3 or e % 2 == 0:
+        raise ValueError("public exponent must be an odd integer of at least 3")
     while True:
         candidate = secrets.randbits(bits) | (1 << (bits - 1)) | 1
         if gcd(candidate - 1, e) == 1 and is_probable_prime(candidate, rounds):
@@ -227,7 +231,7 @@ def pss_verify(message: bytes, signature: bytes, public_key: RSAPublicKey, salt_
         h_len = 32
         em_bits = public_key.n.bit_length() - 1
         em_len = (em_bits + 7) // 8
-        if len(signature) != public_key.size_bytes or em_len < h_len + salt_length + 2:
+        if salt_length < 0 or len(signature) != public_key.size_bytes or em_len < h_len + salt_length + 2:
             return False
         sig_value = int.from_bytes(signature, "big")
         if sig_value >= public_key.n:

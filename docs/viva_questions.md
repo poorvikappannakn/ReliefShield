@@ -16,3 +16,10 @@
 14. **How does tampering fail?** Package edits invalidate RSA-PSS; edits to ciphertext also invalidate the signature and AES-GCM tag.
 15. **What is the project's SDG connection?** Secure, accountable relief processes support the aims of SDG 1 and SDG 16; the prototype demonstrates technical controls, not measured social impact.
 
+16. **Why does the wrong recipient show GCM as unreached?** OAEP must recover a 16-byte AES key before the program can authenticate the encrypted record. A failure during key recovery cannot supply evidence about GCM.
+17. **Why can the amount exercise operate without the issuer private key?** Anyone with the recipient public key can encrypt a new record for that recipient. Only the authorized signer can produce a signature that verifies under the trusted issuer key.
+18. **Why can two integrity checks disagree?** They cover different inputs. A signature-only edit affects PSS while the original ciphertext and tag can still authenticate under GCM.
+19. **What prevents two simultaneous approvals?** The receiver checks for an earlier approval, and SQLite enforces uniqueness again inside the final write transaction. The winning approval and its log entry commit together.
+20. **What makes timing evidence reproducible?** Use the displayed sample counts, units, data size and exported observations. Exact timings vary. One RSA key-generation sample gives a single observation rather than a distribution.
+21. **What independent evidence checks the RSA code?** A Windows test sends public parameters, a synthetic probe and a signature to CNG. CNG verifies the project's PSS signature and encrypts the probe under OAEP for the project's decoder. The application continues to use handwritten RSA.
+

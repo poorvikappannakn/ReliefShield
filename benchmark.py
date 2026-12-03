@@ -1,15 +1,14 @@
-"""Measure the prototype's real cryptographic operation times.
-
-Run `python benchmark.py` to write results/benchmark.csv, benchmark.json, and
-benchmark.png. Default repetitions are deliberately small for a classroom demo.
-"""
+"""Time real cryptographic operations and export one run as CSV, JSON and PNG."""
 
 from __future__ import annotations
 
 import argparse
 import csv
 import json
-import os
+from datetime import datetime
+from io import BytesIO, StringIO
+from threading import Lock
+from uuid import uuid4
 from pathlib import Path
 import secrets
 import time
@@ -18,21 +17,27 @@ from crypto.aes import gcm_decrypt, gcm_encrypt
 from crypto.rsa import generate_keypair, oaep_decrypt, oaep_encrypt, pss_sign, pss_verify
 
 
-def _timed(function, repetitions: int) -> tuple[float, object]:
+BENCHMARK_PLAINTEXT = b"Synthetic disaster relief beneficiary record; " * 24
+_plot_lock = Lock()
+
+
+def _timed(operation, function, repetitions):
     samples = []
     result = None
     for _ in range(repetitions):
         start = time.perf_counter()
         result = function()
         samples.append((time.perf_counter() - start) * 1000)
-    return sum(samples) / len(samples), result
+    return {"operation": operation, "samples": len(samples),
+            "mean_milliseconds": sum(samples) / len(samples),
+            "min_milliseconds": min(samples), "max_milliseconds": max(samples)}, result
 
 
-def measure(repetitions: int = 1) -> list[dict[str, float | str]]:
+def measure(repetitions: int = 1) -> list[dict]:
     if repetitions < 1:
         raise ValueError("repetitions must be at least one")
     key = secrets.token_bytes(16)
-    plaintext = (b"Synthetic disaster relief beneficiary record; " * 24)
+    plaintext = BENCHMARK_PLAINTEXT
     aes_result: dict[str, bytes] = {}
 
     def encrypt_aes():
@@ -40,71 +45,81 @@ def measure(repetitions: int = 1) -> list[dict[str, float | str]]:
         aes_result.update(nonce=nonce, ciphertext=ciphertext, tag=tag)
         return ciphertext
 
-    aes_encrypt_ms, _ = _timed(encrypt_aes, repetitions)
-    aes_decrypt_ms, recovered = _timed(
+    aes_encrypt, _ = _timed("AES-GCM encryption", encrypt_aes, repetitions)
+    aes_decrypt, recovered = _timed(
+        "AES-GCM decryption",
         lambda: gcm_decrypt(key, aes_result["nonce"], aes_result["ciphertext"], aes_result["tag"]), repetitions
     )
     if recovered != plaintext:
         raise RuntimeError("AES-GCM benchmark decryption did not recover its input")
-    keygen_ms, pair = _timed(lambda: generate_keypair(2048), 1)
+    keygen, pair = _timed("RSA-2048 key generation", lambda: generate_keypair(2048), 1)
     public_key, private_key = pair
     sample_aes_key = secrets.token_bytes(16)
-    rsa_encrypt_ms, wrapped = _timed(lambda: oaep_encrypt(sample_aes_key, public_key), repetitions)
-    rsa_decrypt_ms, unwrapped = _timed(lambda: oaep_decrypt(wrapped, private_key), repetitions)
+    rsa_encrypt, wrapped = _timed("RSA-OAEP key encryption", lambda: oaep_encrypt(sample_aes_key, public_key), repetitions)
+    rsa_decrypt, unwrapped = _timed("RSA-OAEP key decryption", lambda: oaep_decrypt(wrapped, private_key), repetitions)
     if unwrapped != sample_aes_key:
         raise RuntimeError("RSA-OAEP benchmark did not recover the AES key")
     signed_bytes = b"ReliefShield timing sample"
-    sign_ms, signature = _timed(lambda: pss_sign(signed_bytes, private_key), repetitions)
-    verify_ms, verified = _timed(lambda: pss_verify(signed_bytes, signature, public_key), repetitions)
+    sign, signature = _timed("RSA-PSS signature generation", lambda: pss_sign(signed_bytes, private_key), repetitions)
+    verify, verified = _timed("RSA-PSS signature verification", lambda: pss_verify(signed_bytes, signature, public_key), repetitions)
     if not verified:
         raise RuntimeError("RSA-PSS benchmark signature failed verification")
 
-    return [
-        {"operation": "AES-GCM encryption", "mean_milliseconds": aes_encrypt_ms},
-        {"operation": "AES-GCM decryption", "mean_milliseconds": aes_decrypt_ms},
-        {"operation": "RSA-2048 key generation", "mean_milliseconds": keygen_ms},
-        {"operation": "RSA-OAEP key encryption", "mean_milliseconds": rsa_encrypt_ms},
-        {"operation": "RSA-OAEP key decryption", "mean_milliseconds": rsa_decrypt_ms},
-        {"operation": "RSA-PSS signature generation", "mean_milliseconds": sign_ms},
-        {"operation": "RSA-PSS signature verification", "mean_milliseconds": verify_ms},
-    ]
+    return [aes_encrypt, aes_decrypt, keygen, rsa_encrypt, rsa_decrypt, sign, verify]
 
 
-def save_results(results: list[dict[str, float | str]], output_dir: str | Path = "results") -> None:
+def export_results(rows):
+    """Create downloads from this run only. The UI holds these bytes per session."""
+    csv_buffer = StringIO(newline="")
+    writer = csv.DictWriter(csv_buffer, fieldnames=list(rows[0]))
+    writer.writeheader()
+    writer.writerows(rows)
+    png = BytesIO()
+    with _plot_lock:
+        from matplotlib.backends.backend_agg import FigureCanvasAgg
+        from matplotlib.figure import Figure
+
+        figure = Figure(figsize=(9, 4.5), layout="constrained")
+        axis = figure.subplots()
+        labels = [row["operation"] for row in rows]
+        means = [row["mean_milliseconds"] for row in rows]
+        axis.hlines(labels, [row["min_milliseconds"] for row in rows],
+                    [row["max_milliseconds"] for row in rows], color="#14675e", label="Min to max")
+        axis.scatter(means, labels, color="#14675e", label="Mean")
+        axis.set_xscale("log")
+        axis.invert_yaxis()
+        axis.set_xlabel("Milliseconds (log scale)")
+        axis.set_title("Measured cryptographic operation times")
+        axis.grid(axis="x", alpha=0.25)
+        axis.legend()
+        FigureCanvasAgg(figure).print_png(png)
+    return {"csv": csv_buffer.getvalue().encode("utf-8"),
+            "json": json.dumps(rows, indent=2).encode("utf-8"), "png": png.getvalue()}
+
+
+def save_results(results, output_dir=None) -> Path:
+    if output_dir is None:
+        run_id = datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + uuid4().hex[:8]
+        output_dir = Path("results") / run_id
     output_path = Path(output_dir)
+    exports = export_results(results)
     output_path.mkdir(parents=True, exist_ok=True)
-    with (output_path / "benchmark.csv").open("w", newline="", encoding="utf-8") as handle:
-        writer = csv.DictWriter(handle, fieldnames=["operation", "mean_milliseconds"])
-        writer.writeheader()
-        writer.writerows(results)
-    (output_path / "benchmark.json").write_text(json.dumps(results, indent=2), encoding="utf-8")
-
-    os.environ.setdefault("MPLCONFIGDIR", str(output_path / ".mplconfig"))
-    import matplotlib.pyplot as plt
-
-    labels = [str(row["operation"]) for row in results]
-    values = [float(row["mean_milliseconds"]) for row in results]
-    figure, axis = plt.subplots(figsize=(10, 5.5))
-    bars = axis.barh(labels, values, color=["#147d75", "#27a599", "#f09b52", "#5b77bd", "#798cbe", "#9b6ab4", "#bc8acb"])
-    axis.set_xlabel("Mean execution time (milliseconds)")
-    axis.set_title("ReliefShield cryptographic operation timings")
-    axis.grid(axis="x", alpha=0.25)
-    axis.bar_label(bars, fmt="%.2f ms", padding=4, fontsize=8)
-    figure.tight_layout()
-    figure.savefig(output_path / "benchmark.png", dpi=160)
-    plt.close(figure)
+    for extension, content in exports.items():
+        (output_path / f"benchmark.{extension}").write_bytes(content)
+    return output_path
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repetitions", type=int, default=1, help="repetitions per operation (key generation is measured once)")
-    parser.add_argument("--output-dir", default="results")
+    parser.add_argument("--output-dir", default=None)
     args = parser.parse_args()
     results = measure(args.repetitions)
-    save_results(results, args.output_dir)
+    directory = save_results(results, args.output_dir)
     for row in results:
-        print(f"{row['operation']:<38} {row['mean_milliseconds']:>10.2f} ms")
-    print(f"Saved CSV, JSON, and graph to {Path(args.output_dir).resolve()}")
+        print(f"{row['operation']:<30} n={row['samples']}  mean {row['mean_milliseconds']:.3f} ms  "
+              f"min {row['min_milliseconds']:.3f}  max {row['max_milliseconds']:.3f}")
+    print(f"Saved CSV, JSON, and graph to {directory.resolve()}")
 
 
 if __name__ == "__main__":

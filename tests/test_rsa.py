@@ -1,3 +1,6 @@
+import pytest
+
+from crypto import rsa
 from crypto.rsa import (
     extended_gcd, gcd, is_probable_prime, modular_exponentiation, modular_inverse,
     oaep_decrypt, oaep_encrypt, pss_sign, pss_verify,
@@ -12,6 +15,16 @@ def test_rsa_integer_math():
     assert modular_exponentiation(4, 13, 497) == pow(4, 13, 497)
     assert is_probable_prime(104729)
     assert not is_probable_prime(104729 * 3)
+
+
+@pytest.mark.parametrize("exponent", [-3, 0, 1, 2, 65536, True, 3.0, None])
+def test_prime_generation_validates_exponent_before_sampling(exponent, monkeypatch):
+    def unexpected_sample(bits):
+        pytest.fail("An invalid exponent reached prime generation")
+
+    monkeypatch.setattr(rsa.secrets, "randbits", unexpected_sample)
+    with pytest.raises(ValueError, match="public exponent"):
+        rsa.generate_prime(16, e=exponent)
 
 
 def test_rsa_2048_keypair_and_oaep_round_trip(keypairs):

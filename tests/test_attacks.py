@@ -17,7 +17,7 @@ def test_forged_package_rejected_by_trusted_issuer(sample_record, keypairs, tmp_
     forged["signature"] = __import__("base64").b64encode(pss_sign(canonical_json(unsigned), attacker_private)).decode("ascii")
     assert not verify_package_signature(forged, issuer_public, "relief-org-demo")
     store = TransactionStore(tmp_path / "forged.sqlite3")
-    outcome = process_package(forged, recipient_private, issuer_public, store)
+    outcome = process_package(forged, recipient_private, issuer_public, store, approve=True)
     assert outcome["status"] == "rejected"
     assert not store.has_processed(sample_record["transaction_id"])
 
@@ -27,8 +27,8 @@ def test_duplicate_transaction_rejected_and_attempt_logged(sample_record, keypai
     recipient_public, recipient_private = keypairs["recipient"]
     package = create_package(sample_record, recipient_public, issuer_private, "relief-org-demo", "centre-demo")
     store = TransactionStore(tmp_path / "history.sqlite3")
-    first = process_package(package, recipient_private, issuer_public, store)
-    second = process_package(package, recipient_private, issuer_public, store)
+    first = process_package(package, recipient_private, issuer_public, store, approve=True)
+    second = process_package(package, recipient_private, issuer_public, store, approve=True)
     assert first["status"] == "approved"
     assert second["status"] == "duplicate"
     assert store.has_processed(sample_record["transaction_id"])

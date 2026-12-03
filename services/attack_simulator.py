@@ -1,92 +1,150 @@
-"""Hands-on attack demonstrations that execute the real verification code."""
+"""Local exercises on synthetic packages. Only replay requires storage."""
 
-from __future__ import annotations
-
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import base64
-import copy
-import uuid
 
-from crypto.hybrid import canonical_json, create_package, verify_package_signature
-from crypto.aes import gcm_decrypt
-from crypto.rsa import RSAPrivateKey, RSAPublicKey, oaep_decrypt, pss_sign
+from crypto.hybrid import (
+    CENTRE_ID, ISSUER_ID, MAX_AMOUNT, authenticate_ciphertext, build_envelope, decode_record,
+    parse_package, recover_aes_key, sign_package, verify_package_signature,
+)
+from database.db import TransactionStore
 from services.receiver import process_package
 
 
-def run_attack_suite(record: dict, valid_package: dict,
-                     issuer_private_key: RSAPrivateKey, issuer_public_key: RSAPublicKey,
-                     recipient_private_key: RSAPrivateKey, wrong_recipient_private_key: RSAPrivateKey,
-                     attacker_private_key: RSAPrivateKey, store) -> list[dict]:
-    """Execute five attacks and return observed results for the UI/tests."""
-    results = []
-
-    encrypted_key = base64.b64decode(valid_package["encrypted_aes_key"])
+def attempt_access(package, recipient_key, trusted_key):
+    """Keep secret material local and distinguish unattempted stages from failures."""
+    result = {"oaep": None, "gcm": None, "record": None, "reason": ""}
+    if not verify_package_signature(package, trusted_key, ISSUER_ID):
+        result["reason"] = "Issuer signature or identity failed verification."
+        return result
+    if package["recipient_id"] != CENTRE_ID:
+        result["reason"] = "The signed package addresses a different centre."
+        return result
     try:
-        oaep_decrypt(encrypted_key, wrong_recipient_private_key)
-        wrong_key_rejected, wrong_key_reason = False, "Unexpectedly recovered the AES key"
+        key = recover_aes_key(package, recipient_key)
     except ValueError as exc:
-        wrong_key_rejected, wrong_key_reason = True, str(exc)
-    results.append({"attack": "Wrong recipient private key", "input": "Valid package AES key envelope",
-                    "detail": "Attempt OAEP decryption using an unrelated private key",
-                    "rejected": wrong_key_rejected, "reason": wrong_key_reason})
-
-    baseline_record = dict(record)
-    baseline_record["relief_amount"] = 5000
-    baseline_package = create_package(baseline_record, recipient_private_key.public_key,
-                                      issuer_private_key, valid_package["issuer_id"], valid_package["recipient_id"])
-    altered_record = dict(baseline_record)
-    altered_record["relief_amount"] = 50000
-    substituted = create_package(altered_record, recipient_private_key.public_key,
-                                 issuer_private_key, valid_package["issuer_id"], valid_package["recipient_id"])
-    substituted["signature"] = baseline_package["signature"]
-    amount_attack_rejected = not verify_package_signature(substituted, issuer_public_key, valid_package["issuer_id"])
-    results.append({"attack": "Alter amount with original signature", "input": "Rs. 5,000 changed to Rs. 50,000",
-                    "detail": "Substitute a freshly encrypted altered record but retain the original signature",
-                    "rejected": amount_attack_rejected,
-                    "reason": "The retained signature does not authenticate the substituted package" if amount_attack_rejected else "Signature unexpectedly verified"})
-
-    forged = copy.deepcopy(valid_package)
-    unsigned = {key: value for key, value in forged.items() if key != "signature"}
-    forged["signature"] = base64.b64encode(pss_sign(canonical_json(unsigned), attacker_private_key)).decode("ascii")
-    forgery_rejected = not verify_package_signature(forged, issuer_public_key, valid_package["issuer_id"])
-    results.append({"attack": "Forged issuer request", "input": "Attacker-created RSA-PSS signature",
-                    "detail": "Sign the package using an attacker's key, then check with the trusted issuer public key",
-                    "rejected": forgery_rejected,
-                    "reason": "Signature does not verify under the trusted issuer key" if forgery_rejected else "Forged signature unexpectedly verified"})
-
-    replay_record = dict(record)
-    replay_record["transaction_id"] = f"REPLAY-{uuid.uuid4().hex[:12]}"
-    replay_package = create_package(replay_record, recipient_private_key.public_key, issuer_private_key,
-                                    valid_package["issuer_id"], valid_package["recipient_id"])
-    first = process_package(replay_package, recipient_private_key, issuer_public_key, store,
-                            valid_package["issuer_id"], valid_package["recipient_id"])
-    replay = process_package(replay_package, recipient_private_key, issuer_public_key, store,
-                             valid_package["issuer_id"], valid_package["recipient_id"])
-    replay_rejected = first["status"] == "approved" and replay["status"] == "duplicate"
-    results.append({"attack": "Replay processed package", "input": "Resubmit the same valid package",
-                    "detail": f"First attempt: {first['status']}; second attempt: {replay['status']}",
-                    "rejected": replay_rejected,
-                    "reason": replay["message"] if replay_rejected else f"Unexpected result: {first['status']} then {replay['status']}"})
-
-    tampered = copy.deepcopy(valid_package)
-    raw_ciphertext = bytearray(base64.b64decode(tampered["ciphertext"]))
-    if raw_ciphertext:
-        raw_ciphertext[0] ^= 0x01
-    else:
-        raw_ciphertext.append(1)
-    tampered["ciphertext"] = base64.b64encode(raw_ciphertext).decode("ascii")
-    signature_rejected = not verify_package_signature(tampered, issuer_public_key, valid_package["issuer_id"])
-    aes_key = oaep_decrypt(encrypted_key, recipient_private_key)
+        result.update(oaep=False, reason=str(exc))
+        return result
+    result["oaep"] = True
     try:
-        gcm_decrypt(aes_key, base64.b64decode(tampered["nonce"]), bytes(raw_ciphertext),
-                    base64.b64decode(tampered["tag"]))
-        gcm_rejected = False
-    except ValueError:
-        gcm_rejected = True
-    ciphertext_rejected = signature_rejected and gcm_rejected
-    results.append({"attack": "Modify encrypted ciphertext", "input": "Flip one ciphertext bit",
-                    "detail": "Keep the original signature; check RSA-PSS and then AES-GCM with the recovered key",
-                    "rejected": ciphertext_rejected,
-                    "reason": ("RSA-PSS rejects the changed package and AES-GCM rejects the changed ciphertext tag"
-                               if ciphertext_rejected else "A tampered package passed an integrity check")})
-    return results
+        plaintext = authenticate_ciphertext(package, key)
+    except ValueError as exc:
+        result.update(gcm=False, reason=str(exc))
+        return result
+    result["gcm"] = True
+    try:
+        result["record"] = decode_record(plaintext, package)
+        result["reason"] = "The selected key recovered the AES key and the record passed authentication and validation."
+    except ValueError as exc:
+        result["reason"] = str(exc)
+    return result
+
+
+def check_amount(record, package, amount, recipient_public_key, trusted_key):
+    original = record["relief_amount"]
+    if type(amount) is not int or amount <= 0:
+        raise ValueError("Enter a positive whole number of rupees.")
+    candidate = package
+    if amount != original:
+        candidate = build_envelope(dict(record, relief_amount=amount), recipient_public_key,
+                                   package["issuer_id"], package["recipient_id"])
+        candidate["signature"] = package["signature"]
+    verified = verify_package_signature(candidate, trusted_key, ISSUER_ID)
+    return {"original": original, "submitted": amount, "signature_retained": candidate["signature"] == package["signature"],
+            "verified": verified, "reason": "The original signature authenticates this envelope." if verified
+            else "The original signature does not authenticate the submitted envelope."}
+
+
+def check_signer(package, signing_key, trusted_key):
+    signed = sign_package(package, signing_key)
+    verified = verify_package_signature(signed, trusted_key, ISSUER_ID)
+    return {"signature": signed["signature"], "verified": verified, "trusted_issuer": ISSUER_ID,
+            "reason": "Authenticated under the trusted issuer key." if verified
+            else "The signature or issuer identity failed the trusted issuer check."}
+
+
+class ReplayExercise:
+    """A single fixed package and its own disposable SQLite ledger."""
+
+    def __init__(self, package):
+        self.package = dict(package)
+        self.directory = TemporaryDirectory(prefix="reliefshield-replay-")
+        self.store = TransactionStore(Path(self.directory.name) / "replay.sqlite3")
+        self.approved_amount = 0
+
+    def close(self):
+        self.directory.cleanup()
+
+    def submit(self, recipient_key, trusted_key):
+        result = process_package(self.package, recipient_key, trusted_key, self.store, ISSUER_ID, CENTRE_ID, approve=True)
+        if result["status"] == "approved":
+            self.approved_amount = result["record"]["relief_amount"]
+        return result
+
+    @property
+    def approvals(self):
+        return int(self.store.has_processed(self.package["transaction_id"]))
+
+
+def check_ciphertext(package, recipient_key, trusted_key, index=0, bit=0, *, flip=True):
+    parsed = parse_package(package)
+    original = base64.b64decode(parsed["ciphertext"], validate=True)
+    if not 0 <= index < len(original) or not 0 <= bit <= 7:
+        raise ValueError("Choose a byte in the ciphertext and a bit between 0 and 7.")
+    modified = bytearray(original)
+    if flip:
+        modified[index] ^= 1 << bit
+    candidate = dict(parsed, ciphertext=base64.b64encode(modified).decode("ascii"))
+    verified = verify_package_signature(candidate, trusted_key, ISSUER_ID)
+    result = {"original_hex": original.hex(" "), "submitted_hex": modified.hex(" "),
+              "index": index, "bit": bit, "before": original[index], "after": modified[index],
+              "pss": verified, "gcm": None, "reason": ""}
+    # This second, independent check is confined to the diagnostic page.
+    try:
+        key = recover_aes_key(parsed, recipient_key)
+    except ValueError as exc:
+        result["reason"] = str(exc)
+        return result
+    try:
+        authenticate_ciphertext(candidate, key)
+        result.update(gcm=True, reason="AES-GCM authenticated the submitted ciphertext.")
+    except ValueError as exc:
+        result.update(gcm=False, reason=str(exc))
+    return result
+
+
+def run_attack_suite(record, valid_package, issuer_private_key, issuer_public_key,
+                     recipient_private_key, wrong_recipient_private_key, attacker_private_key,
+                     store=None):
+    """Quick presets. The legacy store argument is accepted but never used for writes."""
+    access = attempt_access(valid_package, wrong_recipient_private_key, issuer_public_key)
+    original_amount = record["relief_amount"]
+    alternative = original_amount * 10 if original_amount <= MAX_AMOUNT // 10 else original_amount - 1
+    amount = check_amount(record, valid_package, alternative,
+                          recipient_private_key.public_key, issuer_public_key)
+    signer = check_signer(valid_package, attacker_private_key, issuer_public_key)
+    trusted_signer = check_signer(valid_package, issuer_private_key, issuer_public_key)
+    exercise = ReplayExercise(valid_package)
+    try:
+        first = exercise.submit(recipient_private_key, issuer_public_key)
+        second = exercise.submit(recipient_private_key, issuer_public_key)
+    finally:
+        exercise.close()
+    cipher = check_ciphertext(valid_package, recipient_private_key, issuer_public_key)
+
+    def summary(name, original_input, rejected, detail):
+        return {"attack": name, "input": original_input, "rejected": rejected, "detail": detail, "reason": detail}
+
+    return [
+        summary("Unauthorized access", "Issued key envelope and unrelated recipient", access["oaep"] is False, access["reason"]),
+        summary("Amount substitution", f"Rs. {original_amount}", not amount["verified"],
+                f"Rs. {amount['original']} to Rs. {amount['submitted']}. {amount['reason']}"),
+        summary("Forged request", "Trusted and attacker signing identities", trusted_signer["verified"] and not signer["verified"],
+                f"Trusted signature verified = {trusted_signer['verified']}. {signer['reason']}"),
+        summary("Replay", valid_package["transaction_id"], first["status"] == "approved" and second["status"] == "duplicate",
+                f"First submission {first['status']}. Second submission {second['status']}."),
+        summary("Ciphertext modification", "Byte 0, bit 0", cipher["pss"] is False and cipher["gcm"] is False,
+                f"RSA-PSS verified = {cipher['pss']}. AES-GCM authenticated = {cipher['gcm']}. {cipher['reason']}"),
+    ]
 
